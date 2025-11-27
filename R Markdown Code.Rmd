@@ -1,0 +1,561 @@
+---
+title: "Final Project"
+subtitle: "Predicting S&P 500 Index Returns Using Macroeconomic & Financial Factors"
+output:
+  html_document:
+    toc: true
+    toc_depth: '3'
+    df_print: paged
+---
+
+```{r setup, echo=FALSE, include=FALSE}
+# Packages
+library(quantmod)
+library(tidyverse)
+library(tidyquant)
+library(lubridate)
+library(fredr)
+library(forecast)
+library(tseries)
+library(lmtest)    
+library(sandwich)
+library(broom)
+library(knitr)
+library(kableExtra)
+library(zoo)
+library(jtools)
+library(rugarch)
+library(ggfortify)
+library(car)
+library(ggplot2)
+library(gridExtra)
+
+# FRED API key
+fredr_set_key("3e0e3e3cf98adfcc8594aaa298373a8a")
+
+# Global Options
+options(scipen = 999)
+knitr::opts_chunk$set(
+  echo = TRUE,
+  warning = FALSE,
+  message = FALSE,
+  fig.pos = "H",
+  out.extra = "",
+  dpi=600)
+
+# Common theme for PDF plots
+base_theme <- theme_minimal() +
+  theme(
+    text = element_text(size = 10),
+    axis.title = element_text(size = 10, face = "bold"),
+    axis.text = element_text(size = 9),
+    plot.title = element_text(size = 12, face = "bold", hjust = 0.5),
+    legend.title = element_text(size = 9, face = "bold"),
+    legend.text = element_text(size = 8)
+  )
+```
+
+# **PART 1 - Data Acquisition**
+
+## ***Step 1 - Getting Macroeconomic Data (Source: FRED)***
+
+```{r fred data}
+# FRED Macroeconomic Indicators
+macro_vars <- tibble(
+  symbol = c(
+    "UNRATE",      # Unemployment Rate
+    "FEDFUNDS",    # Effective Fed Funds Rate
+    "CPIAUCSL",    # CPI Urban Consumers
+    "PCEPILFE",    # Core PCE Inflation
+    "GS10",        # 10-Year Treasury Rate
+    "GS2",         # 2-Year Treasury Rate
+    "T10Y2Y",      # 10Y-2Y Yield Curve
+    "VIXCLS",      # CBOE Volatility Index (VIX)
+    "UMCSENT",     # Univ of Michigan Consumer Sentiment
+    "HOUST",       # Housing Starts
+    "PAYEMS",      # Nonfarm Payrolls
+    "INDPRO",      # Industrial Production
+    "RSXFS",       # Retail Sales
+    "EXCSRESNW",   # Excess Bank Reserves
+    "MICH",        # Inflation Expectations
+    "DTWEXBGS",    # Trade-Weighted Dollar Index
+    "NASDAQQGLDI", # Gold Price
+    "DCOILBRENTEU",    # Crude Oil Price
+    "CPILFESL",    # Core CPI
+    "TB3MS"        # 3-Month Treasury Rate
+  ),
+  name = c("unemp_rate", "fed_funds", "cpi", "core_pce", 
+           "treasury_10y", "treasury_2y", "yield_curve", "vix",
+           "consumer_sent", "housing_starts", "nonfarm_payrolls",
+           "ind_prod", "retail_sales", "excess_reserves", 
+           "inflation_exp", "dollar_index","gold_price", "oil_price",
+           "core_cpi", "treasury_3m"), frequency = "m")
+
+# Monthly Data Range
+start_date <- as.Date("2013-01-01")
+end_date <- as.Date("2025-11-01")  
+date_seq <- seq.Date(start_date, end_date, by = "month") %>% 
+  floor_date("month") 
+
+# Fetching Data
+fetch_fred_series <- function(series_id, series_name, obs_start, obs_end) {
+  tryCatch({
+    raw_data <- fredr_series_observations(
+      series_id = series_id,
+      observation_start = obs_start,
+      observation_end = obs_end,
+      frequency = "m",
+      aggregation_method = "eop"
+    )
+    
+    full_series <- tibble(date = date_seq, value = NA_real_)
+    
+    merged <- full_series %>%
+      left_join(
+        raw_data %>% mutate(date = floor_date(as.Date(date), "month")),
+        by = "date"
+      ) %>%
+      mutate(value = coalesce(value.y, value.x)) %>%
+      select(date, value)
+    
+    merged$value <- na.locf(merged$value, na.rm = FALSE)
+    colnames(merged)[2] <- series_name
+    return(merged)
+    
+  }, error = function(e) {
+    warning(sprintf("Failed to fetch %s (%s): %s", 
+                    series_name, series_id, e$message))
+    tibble(date = date_seq, !!series_name := NA_real_)
+  })
+}
+
+# Fetching Loop
+macro_data <- tibble(date = date_seq)
+
+for (i in seq_along(macro_vars$symbol)) {
+  new_data <- fetch_fred_series(
+    macro_vars$symbol[i],
+    macro_vars$name[i],
+    start_date,
+    end_date
+  )
+  macro_data <- left_join(macro_data, new_data, by = "date")
+  message(sprintf("Fetched %s (%d/%d)", 
+                  macro_vars$name[i], i, nrow(macro_vars)))
+}
+```
+
+## ***Step 2 - Getting Categorical Variables (Monetary Policy Regime)***
+
+```{r monpolreg}
+# Variable 1 - Fed Policy Regime
+df <- macro_data %>%
+  mutate(
+    # Calculating 6-month Change in Fed Funds Rate
+    ff_change = fed_funds - lag(fed_funds, 6),
+    
+    # Defining Regimes
+    policy_regime = case_when(
+      ff_change > 0.75 ~ "Aggressive_Tightening",  
+      ff_change < -0.50 ~ "Aggressive_Easing",     
+      TRUE ~ "Neutral_Stance"
+    ) %>% as.factor(),
+    
+    # Cleaning Up Temporary Column
+    ff_change = NULL
+  )
+
+# Variable 2 - Volatility Regime
+df <- df %>%
+  mutate(
+    # Calculating Rolling 12-Month VIX Percentiles
+    vix_rolling_low = zoo::rollapply(vix, 
+                                     width = 12, 
+                                    FUN = function(x) 
+                                      quantile(x, 0.25, na.rm = TRUE),
+                                    align = "right", fill = NA),
+    vix_rolling_high = zoo::rollapply(vix, width = 12, 
+                                     FUN = function(x) 
+                                       quantile(x, 0.75, na.rm = TRUE),
+                                     align = "right", fill = NA),
+    
+    # Defining Regimes Relative to Recent History
+    vol_regime = case_when(
+      vix > vix_rolling_high ~ "High_Vol",
+      vix < vix_rolling_low ~ "Low_Vol",
+      TRUE ~ "Normal_Vol"
+    ) %>% as.factor(),
+    
+    # Clean up temporary columns
+    vix_rolling_low = NULL,
+    vix_rolling_high = NULL
+  )
+
+# Removing Initial NAs from Rolling Calculations
+df <- na.omit(df)
+
+# Variable 3 - Yield Curve State Variable
+df <- df %>%
+  mutate(yield_state = ifelse((treasury_10y - treasury_2y) < 0, 
+                              "Inverted", "Normal") %>% 
+      as.factor()
+  )
+```
+
+## ***Step 3 - Get S&P 500 Returns (My Dependent Variable)***
+
+```{r sp500}
+# FRED-Matching Data Range
+start_date <- as.Date("2012-12-01")
+end_date <- as.Date("2025-12-01")   
+
+# Fetching S&P 500 Data
+sp500 <- tq_get("^GSPC", 
+                from = start_date, 
+                to = end_date,
+                get = "stock.prices") %>%
+  mutate(date = floor_date(date, "month")) %>%
+  group_by(date) %>%
+  summarise(
+    close = last(adjusted),
+    volume = mean(volume)
+  ) %>%
+  mutate(
+    sp500_return = log(close / lag(close)) * 100  
+  ) %>%
+  na.omit()  
+```
+
+## ***Step 4 - Merging Datasets***
+
+```{r merge}
+full_data <- df %>%
+  right_join(sp500, by = "date") %>%
+  na.omit()
+```
+
+# **PART 2 - Data Feature Engineering**
+
+## ***Step 1 - Scaling Variables for Model***
+
+```{r scale}
+# Scaling Continuous Variables for Interpretation
+full_data_scaled <- full_data %>%
+  mutate(across(where(is.numeric) & !contains("return"), 
+                scale))
+```
+
+## ***Step 2 - Checking for Correlations and Multicollinearity***
+
+```{r corr, fig.align='center', fig.height=10, fig.width=10}
+# Checking on Correlations and Multicollinearity
+cor_matrix <- full_data_scaled %>%
+  select(where(is.numeric)) %>%
+  cor(use = "pairwise.complete.obs")
+corrplot::corrplot(cor_matrix, type = "upper", tl.cex = 0.6)  
+```
+
+# **PART 3 - Statistical Modeling**
+
+## ***Step 1 - Base Linear Regression Model***
+
+### *Step 1.1 - Base Model Fit*
+
+```{r base model fit}
+# Getting the Predictors and Response Variable into Dataframe
+model_data <- full_data_scaled %>%
+  select(-date,-close,-volume)  
+
+# Fitting the Model
+base_model <- lm(sp500_return ~ ., data = model_data)
+```
+
+### *Step 1.2 - Base Model Fit Summary*
+
+```{r base model sum}
+# Overall Base Model Summary
+summ(base_model, digits=4)
+```
+
+### *Step 1.3 - Base Model Fit - Robust Standard Errors*
+
+```{r std error rob}
+# Robust Standard Errors Testing and Visualization
+tidy_model <- coeftest(base_model, vcov = vcovHC(base_model, type = "HC1")) %>%
+  tidy() %>%
+  mutate(
+    stars = case_when(
+      p.value < 0.001 ~ "***",
+      p.value < 0.01  ~ "**",
+      p.value < 0.05  ~ "*",
+      p.value < 0.1   ~ ".",
+      TRUE            ~ ""
+    ),
+    term = gsub("policy_regime", "Policy Regime: ", term),
+    term = gsub("vol_regime", "Volatility Regime: ", term),
+    term = gsub("yield_state", "Yield Curve: ", term),
+    estimate_stars = sprintf("%.3f%s", estimate, stars),
+    p.value = sprintf("%.3f", p.value)
+  ) %>%
+  mutate(term = fct_relevel(term,
+                           "yield_stateInverted",
+                           "policy_regimeAggressive_Tightening",
+                           "vix",
+                           "fed_funds",
+                           "unemp_rate"
+  )) %>%
+  arrange(term)
+
+tidy_model %>%
+  select(
+    Variable = term,
+    `Coefficient` = estimate_stars,
+    `Std. Error` = std.error,
+    `t-value` = statistic,
+    `Pr(>|t|)` = p.value
+  ) %>%
+  mutate(across(where(is.numeric), ~ round(., 3))) %>%
+  kable(
+    caption = "Regression Results with Robust Standard Errors (HC1)",
+    col.names = c("Variable", "Coefficient", "Std. Error", "t-value", "p-value"),
+    digits = 3,
+    booktabs = TRUE,
+    escape = FALSE,
+    format = "html",
+    longtable=TRUE,
+    linesep=""
+  ) %>%
+  kable_styling(
+    bootstrap_options = c("striped", "hover", "condensed"),
+    full_width = TRUE,
+    position = "center",
+    font_size = 12
+  ) 
+```
+
+## ***Step 2 - Checking Assumptions***
+
+### *Step 2.1 - Diagnostic Plots*
+
+```{r diag plots, fig.align='center', fig.width=8, fig.height=4}
+# Stylign for Diagnostic Plots
+par(mfrow = c(1, 2),  
+    mar = c(4, 4, 2, 1),  
+    mgp = c(2, 0.8, 0),  
+    cex.lab = 1.1,       
+    cex.main = 1.3)      
+
+## 1. Residuals vs Fitted 
+plot(fitted(base_model), 
+     residuals(base_model),
+     xlab = "Fitted Values", 
+     ylab = "Residuals",
+     main = "Residuals vs Fitted",
+     pch = 16, 
+     col = rgb(0.2, 0.4, 0.8, 0.6),
+     cex = 0.8)
+abline(h = 0, lty = 2, col = "darkred", lwd = 1.5)
+lines(lowess(fitted(base_model), residuals(base_model)), 
+      col = "forestgreen", lwd = 2)
+
+## 2. QQ Plot 
+qqnorm(residuals(base_model),
+       main = "Normal Q-Q Plot",
+       pch = 16,
+       col = rgb(0.8, 0.2, 0.2, 0.6),
+       cex = 0.8,
+       xlab = "Theoretical Quantiles",
+       ylab = "Sample Quantiles")
+qqline(residuals(base_model), col = "darkblue", lwd = 1.5)
+
+# Reset Plot Parameters
+par(mfrow = c(1, 1), mar = c(5, 4, 4, 2) + 0.1)
+```
+
+### *Step 2.2 - Diagnostic Tests Table Results*
+
+```{r diag tests}
+# Diagnostic Test Information
+diagnostic_tests <- bind_rows(
+  tidy(shapiro.test(residuals(base_model))) %>%
+    mutate(Test = "Shapiro-Wilk Normality Test",
+           Interpretation = ifelse(p.value > 0.05, 
+                                  "No evidence against normality", 
+                                  "Non-normal residuals")),
+  
+  tidy(bptest(base_model)) %>%
+    mutate(Test = "Breusch-Pagan Heteroscedasticity Test",
+           Interpretation = ifelse(p.value > 0.05, 
+                                  "Homoscedasticity assumption holds", 
+                                  "Heteroscedasticity detected")),
+  
+  tidy(dwtest(base_model)) %>%
+    mutate(Test = "Durbin-Watson Autocorrelation Test",
+           Interpretation = case_when(
+             statistic < 1.5 ~ "Positive autocorrelation likely",
+             statistic > 2.5 ~ "Negative autocorrelation likely",
+             TRUE ~ "No significant autocorrelation"
+           ))
+) %>%
+  select(Test, Statistic = statistic, 
+         `p-value` = p.value, Interpretation) %>%
+  mutate(across(where(is.numeric), ~ round(., 4)))  
+
+# Diagnostic Test Results Table
+kable(diagnostic_tests,
+      caption = "Regression Diagnostic Tests",
+      col.names = c("Test", "Statistic", "p-value", "Interpretation"),
+      digits = 4,
+      format = "html",
+      booktabs = TRUE) %>%
+  kable_styling(bootstrap_options = c("striped", "hover"),
+                 full_width = FALSE,
+                 position = "center",
+                 font_size = 12) %>%
+  footnote(general = "Significance level: Alpha = 0.05. Robust standard errors used for coefficient inference.",
+           footnote_as_chunk = TRUE) %>%
+  row_spec(0, bold = TRUE, background = "#f0f0f0")
+```
+
+## ***Step 3 - Model Refinement***
+
+### *Step 3.1 - Addressing Autocorrelation*
+
+```{r autocorr}
+# Addressing Autocorrelation with Newey-West SEs
+tidy_model1 <- coeftest(base_model, vcov = NeweyWest(base_model, 
+                                                     lag = 12, 
+                                                     prewhite = FALSE)) %>%
+  tidy() %>%
+  mutate(
+    stars = case_when(
+      p.value < 0.001 ~ "***",
+      p.value < 0.01  ~ "**",
+      p.value < 0.05  ~ "*",
+      p.value < 0.1   ~ ".",
+      TRUE            ~ ""
+    ),
+    term = gsub("policy_regime", "Policy Regime: ", term),
+    term = gsub("vol_regime", "Volatility Regime: ", term),
+    term = gsub("yield_state", "Yield Curve: ", term),
+    estimate_stars = sprintf("%.3f%s", estimate, stars),
+    p.value = sprintf("%.3f", p.value)
+  ) %>%
+  mutate(term = fct_relevel(term,
+                           "yield_stateInverted",
+                           "policy_regimeAggressive_Tightening",
+                           "vix",
+                           "fed_funds",
+                           "unemp_rate"
+  )) %>%
+  arrange(term)
+
+tidy_model1 %>%
+  select(
+    Variable = term,
+    `Coefficient` = estimate_stars,
+    `Std. Error` = std.error,
+    `t-value` = statistic,
+    `Pr(>|t|)` = p.value
+  ) %>%
+  mutate(across(where(is.numeric), ~ round(., 3))) %>%
+  kable(
+    caption = "Autocorrelation-Checked Regression Results with Robust Standard Errors (HC1)",
+    col.names = c("Variable", "Coefficient", "Std. Error", "t-value", "p-value"),
+    digits = 3,
+    booktabs = TRUE,
+    escape = FALSE,
+    format = "html",
+    longtable=TRUE,
+    linesep=""
+  ) %>%
+  kable_styling(
+    bootstrap_options = c("striped", "hover", "condensed"),
+    full_width = TRUE,
+    position = "center",
+    font_size = 12
+  ) 
+```
+
+### *Step 3.2 - Step-Wise Selection of Predictors*
+
+```{r stepwise}
+# Step-wise Selection 
+final_model <- step(base_model, direction = "both", trace = 0)
+summ(final_model, digits=4)
+```
+
+### *Step 3.3 - VIF and Multicollinearity on Final Model*
+
+```{r VIF}
+# Check VIF for Multicollinearity
+print(car::vif(final_model), digits = 4)
+```
+
+## ***Step 4 - Time-Series Models***
+
+```{r time series}
+# Convert S&P 500 Returns to TS Object
+return_ts <- ts(full_data$sp500_return, 
+                start = c(year(start_date), month(start_date)), 
+                frequency = 12)
+
+# Model 1: ARIMA
+arima_model <- auto.arima(return_ts, stepwise = FALSE, approximation = FALSE)
+summary(arima_model)
+
+# Model 2: ETS (Exponential Smoothing)
+ets_model <- ets(return_ts)
+summary(ets_model)
+
+# Model 3: GARCH (volatility clustering)
+garch_spec <- ugarchspec(
+  variance.model = list(model = "sGARCH", garchOrder = c(1,1)),
+  mean.model = list(armaOrder = c(1,1)))
+garch_fit <- ugarchfit(garch_spec, return_ts)
+garch_fit
+```
+
+## ***Step 5 - Comparing Time-Series Models by SSR***
+
+```{r SSR, fig.align='center', fig.height=4, fig.width=6}
+# Extracting SSR
+get_clean_residuals <- function(model) {
+  if ("uGARCHfit" %in% class(model)) {
+    res <- residuals(model, standardize = FALSE)
+    if (is.matrix(res)) res <- res[, 1]  
+  } else {
+    res <- residuals(model)
+  }
+  na.omit(res)  
+}
+
+# Compute SSR for Each Model
+ssr_results <- tibble(
+  model = c("ARIMA", "ETS", "GARCH"),
+  ssr = map_dbl(list(arima_model, ets_model, garch_fit), 
+                ~ sum(get_clean_residuals(.x)^2))
+)
+
+# Tabulating SSR Results
+ssr_results %>%
+  arrange(ssr) %>%
+  mutate(
+    model = fct_reorder(model, ssr),  
+    ssr = round(ssr, 2)               
+  ) %>%
+  kable(
+    caption = "Model Comparison by Sum of Squared Residuals (SSR)",
+    col.names = c("Model", "SSR (Lower = Better)")
+  ) %>%
+  kable_styling(
+    bootstrap_options = c("striped", "hover"),
+    full_width = FALSE,
+    position = "center"
+  ) %>%
+  footnote(general = "SSR calculated on in-sample residuals from Jan 2013 - Nov 2025")
+
+# Getting the Best Model (Lowest SSR)
+best_model <- ssr_results$model[which.min(ssr_results$ssr)]
+best_model
+```
